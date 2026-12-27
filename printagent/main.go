@@ -2,39 +2,64 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
-	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"github.com/contester/printing3/tools"
-	"github.com/go-stomp/stomp"
-	"google.golang.org/protobuf/proto"
-
-	tpb "github.com/contester/printing3/tickets"
 	log "github.com/sirupsen/logrus"
 )
 
 type server struct {
 	sconfig
-	spool spooler
-	// alerts is nil until the connection is up (and in tests).
+	spool  spooler
+	client *agentClient
+	dryRun bool
+
+	// alerts is nil until startAlerts is called (and in tests).
 	alerts *alertMonitor
 
 	pdfOnce sync.Once
 	pdf     pdfPrinter
 	pdfErr  error
+
+	printersMu    sync.Mutex
+	knownPrinters []string
+	busyPrinters  map[string]bool
+
+	wakeCh        chan struct{}
+	printerDoneCh chan struct{}
+	wg            sync.WaitGroup
+
+	// heartbeatInterval overrides leaseDuration()/3 when > 0 (for tests).
+	heartbeatInterval time.Duration
 }
 
 const (
-	defaultJobTimeout = 300 * time.Second
-	pollInterval      = 500 * time.Millisecond
+	defaultJobTimeout          = 300 * time.Second
+	defaultLeaseSeconds        = 60
+	defaultPollIntervalSeconds = 15
+	pollInterval               = 500 * time.Millisecond
 )
+
+func newServer(cfg sconfig, sp spooler) *server {
+	return &server{
+		sconfig:       cfg,
+		spool:         sp,
+		busyPrinters:  make(map[string]bool),
+		wakeCh:        make(chan struct{}, 1),
+		printerDoneCh: make(chan struct{}, 1),
+	}
+}
 
 // printResult is what print learned about a job that was printed.
 type printResult struct {
@@ -105,20 +130,6 @@ func (s *server) print(printerName, docName string, submit func() (uint32, error
 	}, nil
 }
 
-func (s *server) justPrint(printerName, sourceFullName string) error {
-	cmd := exec.Command(s.Gsprint, "-printer", printerName, sourceFullName)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return cmd.Run()
-}
-
-// printPS prints a PostScript file with gsprint. The spooler job is found by
-// its document name.
-func (s *server) printPS(printerName, sourceName, sourceFullName string) (printResult, error) {
-	return s.print(printerName, sourceName, func() (uint32, error) {
-		return 0, s.justPrint(printerName, sourceFullName)
-	})
-}
-
 // printPDF renders a PDF through the printer driver with PDFium. The spooler
 // tells us the job id.
 func (s *server) printPDF(printerName, sourceName string, pdf []byte) (printResult, error) {
@@ -135,6 +146,9 @@ func (s *server) printPDF(printerName, sourceName string, pdf []byte) (printResu
 
 func (s *server) pdfPrinter() (pdfPrinter, error) {
 	s.pdfOnce.Do(func() {
+		if s.pdf != nil {
+			return
+		}
 		dll := s.Pdfium
 		if dll == "" {
 			dll = "pdfium.dll"
@@ -144,63 +158,255 @@ func (s *server) pdfPrinter() (pdfPrinter, error) {
 	return s.pdf, s.pdfErr
 }
 
-func (s *server) processIncoming(ctx context.Context, msg *stomp.Message) error {
-	var job tpb.BinaryJob
-	if err := proto.Unmarshal(msg.Body, &job); err != nil {
-		log.Errorf("Received malformed job: %s", err)
-		return tools.MaybeAck(msg)
+func (s *server) idlePrinters() []string {
+	s.printersMu.Lock()
+	defer s.printersMu.Unlock()
+	idle := make([]string, 0, len(s.knownPrinters))
+	for _, p := range s.knownPrinters {
+		if !s.busyPrinters[p] {
+			idle = append(idle, p)
+		}
 	}
+	return idle
+}
 
-	var data []byte
-	ext := ".ps"
-	if pdf, ok := job.GetPayload().(*tpb.BinaryJob_Pdf); ok {
-		data, ext = pdf.Pdf, ".pdf"
-	} else {
-		data = job.GetPs()
+func (s *server) tryMarkBusy(printer string) bool {
+	s.printersMu.Lock()
+	defer s.printersMu.Unlock()
+	if s.busyPrinters == nil {
+		s.busyPrinters = make(map[string]bool)
 	}
-
-	sourceName := time.Now().Format("2006-01-02T15-04-05") + "-" + job.GetJobId() + ext
-	sourceFullName := filepath.Join(s.Workdir, sourceName)
-	if err := os.WriteFile(sourceFullName, data, 0o644); err != nil {
-		log.Errorf("Error writing file: %s", err)
-		return tools.SendAndAck(msg, s.FailureQueue, &tpb.PrintJobReport{
-			JobExpandedId:    job.GetJobId(),
-			ErrorMessage:     err.Error(),
-			TimestampSeconds: time.Now().Unix(),
-		})
+	if s.busyPrinters[printer] {
+		return false
 	}
+	s.busyPrinters[printer] = true
+	return true
+}
 
-	log.Infof("Sending job %s (%s) to printer %s", job.GetJobId(), ext, job.GetPrinter())
-	var res printResult
-	var err error
-	switch {
-	case *dryRun:
-		log.Infof("Would print %q on %q", sourceFullName, job.GetPrinter())
-	case ext == ".pdf":
-		res, err = s.printPDF(job.GetPrinter(), sourceName, data)
-	default:
-		res, err = s.printPS(job.GetPrinter(), sourceName, sourceFullName)
+func (s *server) markIdle(printer string) {
+	s.printersMu.Lock()
+	delete(s.busyPrinters, printer)
+	s.printersMu.Unlock()
+	signalChan(s.printerDoneCh)
+}
+
+func removeString(list []string, target string) []string {
+	for i, s := range list {
+		if s == target {
+			return append(list[:i], list[i+1:]...)
+		}
 	}
+	return list
+}
 
-	rpb := tpb.PrintJobReport{
-		JobExpandedId:    job.GetJobId(),
-		TimestampSeconds: time.Now().Unix(),
-		NumPages:         job.GetPages(),
-		PagesPrinted:     res.PagesPrinted,
-		SpoolerJobId:     res.JobID,
-		Detail:           res.Detail,
+func (s *server) drainClaims(ctx context.Context) {
+	leaseSec := s.leaseSeconds()
+	idle := s.idlePrinters()
+	for len(idle) > 0 {
+		if ctx.Err() != nil {
+			return
+		}
+		job, ok, err := s.client.claimJob(ctx, idle, leaseSec)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Warnf("Claim failed: %v", err)
+			}
+			return
+		}
+		if !ok {
+			return
+		}
+		if job.Printer == "" {
+			log.Warnf("Claimed attempt %d with empty printer name", job.AttemptID)
+			return
+		}
+		if !s.tryMarkBusy(job.Printer) {
+			log.Errorf("Server returned busy printer %q for attempt %d; stopping drain", job.Printer, job.AttemptID)
+			return
+		}
+		idle = removeString(idle, job.Printer)
+		s.wg.Add(1)
+		go func(j claimedJob) {
+			defer s.wg.Done()
+			defer s.markIdle(j.Printer)
+			s.handleClaimedJob(ctx, j)
+		}(*job)
 	}
+}
 
+func (s *server) runClaimLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.pollInterval())
+	defer ticker.Stop()
+	// Attempt an immediate drain at startup once knownPrinters is populated.
+	s.drainClaims(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.wakeCh:
+			s.drainClaims(ctx)
+		case <-s.printerDoneCh:
+			s.drainClaims(ctx)
+		case <-ticker.C:
+			s.drainClaims(ctx)
+		}
+	}
+}
+
+func (s *server) hbInterval() time.Duration {
+	if s.heartbeatInterval > 0 {
+		return s.heartbeatInterval
+	}
+	return time.Duration(s.leaseSeconds()) * time.Second / 3
+}
+
+func (s *server) handleClaimedJob(ctx context.Context, job claimedJob) {
+	leaseSec := s.leaseSeconds()
+	jobCtx, cancelJob := context.WithCancel(ctx)
+	defer cancelJob()
+
+	var (
+		stateMu      sync.Mutex
+		printStarted bool
+		leaseLost    bool
+	)
+
+	hbCtx, cancelHB := context.WithCancel(ctx)
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		ticker := time.NewTicker(s.hbInterval())
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				err := s.client.heartbeat(hbCtx, job.AttemptID, leaseSec)
+				if errors.Is(err, errLeaseLost) {
+					stateMu.Lock()
+					leaseLost = true
+					prePrint := !printStarted
+					stateMu.Unlock()
+					if prePrint {
+						log.Warnf("Attempt %d: lease lost before print started, aborting", job.AttemptID)
+						cancelJob()
+					} else {
+						log.Warnf("Attempt %d: lease lost while printing", job.AttemptID)
+					}
+					return
+				}
+				if err != nil && hbCtx.Err() == nil {
+					log.Warnf("Attempt %d: heartbeat failed: %v", job.AttemptID, err)
+				}
+			}
+		}
+	}()
+	stopHB := func() {
+		cancelHB()
+		<-hbDone
+	}
+	defer stopHB()
+
+	pdf, headerSHA, err := s.client.fetchPDF(jobCtx, job.AttemptID)
 	if err != nil {
-		log.Errorf("Error printing: %s", err)
-		rpb.ErrorMessage = err.Error()
+		if errors.Is(err, errLeaseLost) || jobCtx.Err() != nil {
+			log.Warnf("Attempt %d: PDF fetch aborted: %v", job.AttemptID, err)
+			return
+		}
+		log.Errorf("Attempt %d: PDF fetch failed: %v", job.AttemptID, err)
+		stopHB()
+		if ackErr := s.client.ackJob(context.WithoutCancel(ctx), job.AttemptID, ackRequest{
+			Agent:  s.agentName(),
+			Status: "failed",
+			Error:  fmt.Sprintf("fetch pdf: %v", err),
+		}); ackErr != nil {
+			log.Errorf("Attempt %d: failed to ack fetch error: %v", job.AttemptID, ackErr)
+		}
+		return
 	}
 
-	return tools.SendAndAck(msg, s.FailureQueue, &rpb)
+	if err := verifyPDFSHA256(pdf, job.SHA256, headerSHA); err != nil {
+		log.Errorf("Attempt %d: %v", job.AttemptID, err)
+		stopHB()
+		if ackErr := s.client.ackJob(context.WithoutCancel(ctx), job.AttemptID, ackRequest{
+			Agent:  s.agentName(),
+			Status: "failed",
+			Error:  err.Error(),
+		}); ackErr != nil {
+			log.Errorf("Attempt %d: failed to ack checksum mismatch: %v", job.AttemptID, ackErr)
+		}
+		return
+	}
+
+	sourceName := fmt.Sprintf("%s-a-%d.pdf", time.Now().Format("2006-01-02T15-04-05"), job.AttemptID)
+	if s.Workdir != "" {
+		sourceFullName := filepath.Join(s.Workdir, sourceName)
+		if err := os.WriteFile(sourceFullName, pdf, 0o644); err != nil {
+			log.Warnf("Attempt %d: can't write debug PDF copy %q: %v", job.AttemptID, sourceFullName, err)
+		}
+	}
+
+	stateMu.Lock()
+	if leaseLost || jobCtx.Err() != nil {
+		stateMu.Unlock()
+		log.Warnf("Attempt %d: aborted before print (lease lost or shutdown)", job.AttemptID)
+		return
+	}
+	printStarted = true
+	stateMu.Unlock()
+
+	log.Infof("Sending attempt %d (job %d, %d bytes) to printer %s", job.AttemptID, job.JobID, len(pdf), job.Printer)
+	var res printResult
+	var printErr error
+	if s.dryRun {
+		log.Infof("Would print %q (%d bytes) on %q", sourceName, len(pdf), job.Printer)
+		res.Detail = "dry run"
+	} else {
+		res, printErr = s.printPDF(job.Printer, sourceName, pdf)
+	}
+
+	ack := ackRequest{
+		Agent:        s.agentName(),
+		Status:       "printed",
+		PagesPrinted: res.PagesPrinted,
+		SpoolerJobID: res.JobID,
+		Detail:       res.Detail,
+	}
+	if printErr != nil {
+		log.Errorf("Attempt %d: error printing: %v", job.AttemptID, printErr)
+		ack.Status = "failed"
+		ack.Error = printErr.Error()
+	}
+
+	stopHB()
+	if ackErr := s.client.ackJob(context.WithoutCancel(ctx), job.AttemptID, ack); ackErr != nil {
+		log.Errorf("Attempt %d: ack failed: %v", job.AttemptID, ackErr)
+	}
+}
+
+func (s *server) run(ctx context.Context) {
+	s.startAlerts(ctx, s.client)
+	s.syncPrinters(ctx)
+	go s.publishPrinters(ctx)
+	go s.client.runSSE(ctx, s.wakeCh)
+	s.runClaimLoop(ctx)
+	log.Info("Shutting down; waiting for in-flight print jobs to finish")
+	s.wg.Wait()
 }
 
 type sconfig struct {
-	Workdir, Gsprint string
+	// ServerURL is the base URL of the contest web server (required).
+	ServerURL string
+	// Token is the Bearer token used on every agent HTTP request (required).
+	Token string
+	// LeaseSeconds is how long a claimed job lease lasts. Default 60.
+	LeaseSeconds int
+	// PollIntervalSeconds is how often to fall back to polling for jobs. Default 15.
+	PollIntervalSeconds int
+
+	// Workdir, if set, receives a debug copy (<timestamp>-a-<attempt_id>.pdf) of each PDF.
+	Workdir string
 	// Pdfium is the path to pdfium.dll, used for PDF jobs. A relative path
 	// is looked up next to the executable. Default pdfium.dll.
 	Pdfium string
@@ -212,9 +418,7 @@ type sconfig struct {
 	// PdfRasterMono sends the bitmaps as 1 bit images that the agent dithers
 	// itself, even to printers that don't say they are black and white.
 	// Printers that say they have 1 bit per pixel always get them.
-	PdfRasterMono             bool
-	StompDSN                  string
-	BinaryQueue, FailureQueue string
+	PdfRasterMono bool
 
 	// JobTimeoutSeconds is how long to wait for a job to leave the print
 	// queue. Default 300.
@@ -222,41 +426,44 @@ type sconfig struct {
 	// SkipPreflight disables the check of the printer status before printing.
 	SkipPreflight bool
 
-	// AgentName tells this agent from others in the printer list sent to the
-	// web application. Default is the host name.
+	// AgentName tells this agent from others in the printer list and requests
+	// sent to the web application. Default is the host name.
 	AgentName string
-	// PrintersQueue is where the list of remote printers goes. Default
-	// contester.printers.
-	PrintersQueue string
-	// PrintersIntervalSeconds is how often that list is sent. Default 300.
+	// PrintersIntervalSeconds is how often the list of remote printers is sent. Default 300.
 	PrintersIntervalSeconds int
-	// AlertsQueue is where printer problems go. Default contester.printeralerts.
-	AlertsQueue string
 	// AlertGraceSeconds is how long a printer has to be unable to print
 	// before anyone is told. Default 20.
 	AlertGraceSeconds int
-	// Prefetch is how many unfinished jobs the broker may hand to the agent.
-	// Jobs waiting behind a stuck printer count, so keep it larger than the
-	// longest backlog one printer can have. Default 100.
-	Prefetch int
 }
 
-func (s *sconfig) prefetch() int {
-	if s.Prefetch > 0 {
-		return s.Prefetch
+func (s *sconfig) validate() error {
+	s.ServerURL = strings.TrimRight(strings.TrimSpace(s.ServerURL), "/")
+	if s.ServerURL == "" {
+		return errors.New("serverurl is required")
 	}
-	return 100
+	u, err := url.Parse(s.ServerURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid serverurl %q: must be an http or https URL", s.ServerURL)
+	}
+	s.Token = strings.TrimSpace(s.Token)
+	if s.Token == "" {
+		return errors.New("token is required")
+	}
+	return nil
 }
 
-// printerOf is the printer a queued job is for; jobs of one printer are
-// printed one after another. A job that can't be read gets its own lane
-// and is dropped by processIncoming.
-func printerOf(msg *stomp.Message) string {
-	var job tpb.BinaryJob
-	if err := proto.Unmarshal(msg.Body, &job); err != nil {
-		return ""
+func (s *sconfig) leaseSeconds() int {
+	if s.LeaseSeconds > 0 {
+		return s.LeaseSeconds
 	}
-	return job.GetPrinter()
+	return defaultLeaseSeconds
+}
+
+func (s *sconfig) pollInterval() time.Duration {
+	if s.PollIntervalSeconds > 0 {
+		return time.Duration(s.PollIntervalSeconds) * time.Second
+	}
+	return defaultPollIntervalSeconds * time.Second
 }
 
 var (
@@ -267,47 +474,32 @@ var (
 
 func main() {
 	flag.Parse()
-	srv := server{spool: newSpooler()}
-	if _, err := toml.DecodeFile(*configFile, &srv.sconfig); err != nil {
+	var cfg sconfig
+	if _, err := toml.DecodeFile(*configFile, &cfg); err != nil {
 		log.Fatal(err)
 	}
+
+	srv := newServer(cfg, newSpooler())
+	srv.dryRun = *dryRun
 
 	if *listOnly {
 		printers, err := srv.spool.RemotePrinters()
 		if err != nil {
 			log.Fatal(err)
 		}
-		for _, p := range printerList(srv.agentName(), time.Now(), printers).Printers {
-			fmt.Println(p.GetUnc())
+		for _, p := range printerList(srv.agentName(), printers).Printers {
+			fmt.Println(p.UNC)
 		}
 		return
 	}
 
-	sconf, err := tools.ParseStompDSN(srv.sconfig.StompDSN)
-	if err != nil {
+	if err := srv.sconfig.validate(); err != nil {
 		log.Fatal(err)
 	}
+	srv.client = newAgentClient(srv.ServerURL, srv.Token, srv.agentName())
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	conn, err := tools.DialStomp(ctx, sconf)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer conn.MustDisconnect()
-
-	// Before the first job, which reads srv.alerts.
-	srv.startAlerts(ctx, conn)
-
-	// Jobs for different printers are printed concurrently, so that a stuck
-	// printer only holds up its own jobs.
-	sub, err := tools.SubscribeAndProcessKeyed(ctx, conn, srv.BinaryQueue, srv.prefetch(), printerOf, srv.processIncoming)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer sub.Unsubscribe()
-
-	go srv.publishPrinters(ctx, conn)
-
-	select {}
+	srv.run(ctx)
 }

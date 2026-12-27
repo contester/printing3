@@ -7,17 +7,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-stomp/stomp"
-	"google.golang.org/protobuf/proto"
-
-	tpb "github.com/contester/printing3/tickets"
 	log "github.com/sirupsen/logrus"
 )
 
 const (
-	defaultAlertsQueue = "contester.printeralerts"
-	defaultAlertGrace  = 20 * time.Second
-	alertPollInterval  = 5 * time.Second
+	defaultAlertGrace = 20 * time.Second
+	alertPollInterval = 5 * time.Second
 )
 
 // Conditions that keep a printer from printing until someone does something.
@@ -140,13 +135,13 @@ type alertMonitor struct {
 	spool spooler
 	agent string
 	grace time.Duration
-	send  func(*tpb.PrinterAlert)
+	send  func(*printerAlert)
 
 	mu       sync.Mutex
 	printers map[string]*watchedPrinter
 }
 
-func newAlertMonitor(sp spooler, agent string, grace time.Duration, send func(*tpb.PrinterAlert)) *alertMonitor {
+func newAlertMonitor(sp spooler, agent string, grace time.Duration, send func(*printerAlert)) *alertMonitor {
 	return &alertMonitor{spool: sp, agent: agent, grace: grace, send: send, printers: make(map[string]*watchedPrinter)}
 }
 
@@ -225,7 +220,7 @@ func (m *alertMonitor) tick(now time.Time) {
 		m.mu.Unlock()
 
 		if change != nil {
-			a := &tpb.PrinterAlert{
+			a := &printerAlert{
 				Agent:            m.agent,
 				Printer:          name,
 				Open:             change.Open,
@@ -250,19 +245,12 @@ func (s *server) alertGrace() time.Duration {
 }
 
 // startAlerts reports printer problems to the web application until ctx ends.
-func (s *server) startAlerts(ctx context.Context, conn *stomp.Conn) {
-	queue := s.AlertsQueue
-	if queue == "" {
-		queue = defaultAlertsQueue
-	}
-	s.alerts = newAlertMonitor(s.spool, s.agentName(), s.alertGrace(), func(a *tpb.PrinterAlert) {
-		body, err := proto.Marshal(a)
-		if err != nil {
-			log.Errorf("Can't marshal printer alert: %v", err)
-			return
-		}
-		if err := conn.Send(queue, "application/vnd.google.protobuf", body, stomp.SendOpt.Header("delivery-mode", "2")); err != nil {
-			log.Errorf("Can't send printer alert: %v", err)
+func (s *server) startAlerts(ctx context.Context, client *agentClient) {
+	s.alerts = newAlertMonitor(s.spool, s.agentName(), s.alertGrace(), func(a *printerAlert) {
+		if err := client.sendAlert(ctx, a); err != nil {
+			if ctx.Err() == nil {
+				log.Errorf("Can't send printer alert: %v", err)
+			}
 		}
 	})
 	go s.alerts.run(ctx)

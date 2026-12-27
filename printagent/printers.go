@@ -6,28 +6,21 @@ import (
 	"sort"
 	"time"
 
-	"github.com/go-stomp/stomp"
-	"google.golang.org/protobuf/proto"
-
-	tpb "github.com/contester/printing3/tickets"
 	log "github.com/sirupsen/logrus"
 )
 
-const (
-	defaultPrintersQueue    = "contester.printers"
-	defaultPrintersInterval = 5 * time.Minute
-)
+const defaultPrintersInterval = 5 * time.Minute
 
-// printerList is the message that tells the web application which printers
-// this agent can print to.
-func printerList(agent string, now time.Time, printers []remotePrinter) *tpb.PrinterList {
+// printerList builds the JSON payload telling the web application which
+// remote printers this agent can print to, sorted by UNC.
+func printerList(agent string, printers []remotePrinter) printersRequest {
 	sorted := append([]remotePrinter(nil), printers...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].UNC < sorted[j].UNC })
-	res := &tpb.PrinterList{Agent: agent, TimestampSeconds: now.Unix()}
+	items := make([]remotePrinterPayload, 0, len(sorted))
 	for _, p := range sorted {
-		res.Printers = append(res.Printers, &tpb.RemotePrinter{Unc: p.UNC, Server: p.Server, Share: p.Share})
+		items = append(items, remotePrinterPayload{UNC: p.UNC, Server: p.Server, Share: p.Share})
 	}
-	return res
+	return printersRequest{Agent: agent, Printers: items}
 }
 
 func (s *server) agentName() string {
@@ -41,34 +34,54 @@ func (s *server) agentName() string {
 	return h
 }
 
-// publishPrinters sends the printer list now and then, until ctx ends. A
-// failure to list the printers is only logged: the web application keeps
-// the last list it got.
-func (s *server) publishPrinters(ctx context.Context, conn *stomp.Conn) {
-	queue := s.PrintersQueue
-	if queue == "" {
-		queue = defaultPrintersQueue
-	}
-	interval := defaultPrintersInterval
+func (s *server) printersInterval() time.Duration {
 	if s.PrintersIntervalSeconds > 0 {
-		interval = time.Duration(s.PrintersIntervalSeconds) * time.Second
+		return time.Duration(s.PrintersIntervalSeconds) * time.Second
 	}
-	t := time.NewTicker(interval)
+	return defaultPrintersInterval
+}
+
+// syncPrinters refreshes knownPrinters from the spooler and sends the list to
+// the web server. On RemotePrinters() error, it logs a warning and keeps the
+// previous knownPrinters list.
+func (s *server) syncPrinters(ctx context.Context) {
+	printers, err := s.spool.RemotePrinters()
+	if err != nil {
+		log.Warnf("Can't list remote printers: %v", err)
+		return
+	}
+	payload := printerList(s.agentName(), printers)
+	uncs := make([]string, 0, len(payload.Printers))
+	for _, p := range payload.Printers {
+		uncs = append(uncs, p.UNC)
+	}
+	s.printersMu.Lock()
+	s.knownPrinters = uncs
+	s.printersMu.Unlock()
+	if len(uncs) > 0 {
+		signalChan(s.wakeCh)
+	}
+
+	if err := s.client.putPrinters(ctx, payload); err != nil {
+		if ctx.Err() == nil {
+			log.Errorf("Can't send printer list: %v", err)
+		}
+		return
+	}
+	log.Infof("Sent list of %d remote printers", len(payload.Printers))
+}
+
+// publishPrinters periodically refreshes and sends the printer list until ctx ends.
+// Call syncPrinters once before launching this goroutine for immediate startup sync.
+func (s *server) publishPrinters(ctx context.Context) {
+	t := time.NewTicker(s.printersInterval())
 	defer t.Stop()
 	for {
-		if printers, err := s.spool.RemotePrinters(); err != nil {
-			log.Warnf("Can't list remote printers: %v", err)
-		} else if body, err := proto.Marshal(printerList(s.agentName(), time.Now(), printers)); err != nil {
-			log.Errorf("Can't marshal printer list: %v", err)
-		} else if err := conn.Send(queue, "application/vnd.google.protobuf", body, stomp.SendOpt.Header("delivery-mode", "2")); err != nil {
-			log.Errorf("Can't send printer list: %v", err)
-		} else {
-			log.Infof("Sent list of %d remote printers to %s", len(printers), queue)
-		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			s.syncPrinters(ctx)
 		}
 	}
 }

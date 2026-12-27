@@ -1,4 +1,14 @@
 # Copy to config.toml next to printagent.exe, or pass -config.
+
+# Base URL of the contest web server (required). Trailing slashes are trimmed.
+serverurl = "https://contest.example.org"
+# Bearer token for authenticating agent HTTP requests (required).
+token = "CHANGEME"
+# Lease duration in seconds when claiming print jobs (default 60).
+# leaseseconds = 60
+# Fallback polling interval in seconds if no SSE wakeup arrives (default 15).
+# pollintervalseconds = 15
+
 # pdfium.dll, used for PDF jobs. A relative path is looked up next to
 # printagent.exe. PDFium comes in win-x64 builds from
 # https://github.com/bblanchon/pdfium-binaries and ships in this package.
@@ -11,33 +21,24 @@
 # the printer does not report being black and white. Black and white printers
 # get them anyway.
 # pdfrastermono = false
-# Directory for the PostScript files that are being printed.
-workdir = "c:\\a\\w"
-# gsprint.exe from Ghostgum/GSview. A bare name is looked up in PATH.
-gsprint = "gsprint"
-stompdsn = "contester:CHANGEME@tcp(broker.example.org)//contester"
-# binaryqueue is read, failurequeue is where reports go. They must match
-# BUSYPRINT_BINARYQUEUE and BUSYPRINT_FAILUREQUEUE of printing3-busyprint.
-binaryqueue = "contester.binaryproto"
-failurequeue = "contester.printingresult"
+
+# Optional directory for saving debug copies (<timestamp>-a-<attempt_id>.pdf)
+# of printed PDFs. Leave empty to disable.
+# workdir = "c:\\a\\w"
+
 # Seconds to wait for a job to leave the print queue before reporting it as
 # stuck (default 300).
 # jobtimeoutseconds = 300
 # Set to true to skip the printer status check (offline etc.) before printing.
 # skippreflight = false
-# Jobs for different printers are printed at the same time; a stuck printer only
-# holds up its own jobs. prefetch is how many unfinished jobs the broker may hand
-# out, including those waiting behind a stuck printer (default 100).
-# prefetch = 100
+
 # A printer that has our jobs waiting but can't print (out of paper, jam, door
-# open, offline, ...) is reported to alertsqueue (default
-# contester.printeralerts) once that has lasted alertgraceseconds (default 20),
-# and again when it works.
-# alertsqueue = "contester.printeralerts"
+# open, offline, ...) is reported to the server once that has lasted
+# alertgraceseconds (default 20), and again when it works.
 # alertgraceseconds = 20
-# Name of this agent in the list of remote printers that is sent to the web
-# application (default: the host name). The list is sent to printersqueue
-# (default contester.printers) every printersintervalseconds (default 300).
+
+# Name of this agent in requests and the list of remote printers sent to the
+# web application (default: the host name). The list is sent immediately at
+# startup and every printersintervalseconds (default 300).
 # agentname = "hall-printserver"
-# printersqueue = "contester.printers"
 # printersintervalseconds = 300

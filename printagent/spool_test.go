@@ -131,14 +131,14 @@ func TestParseUNC(t *testing.T) {
 }
 
 func TestPrinterList(t *testing.T) {
-	l := printerList("hall", time.Unix(100, 0), []remotePrinter{
+	l := printerList("hall", []remotePrinter{
 		{UNC: `\\b\two`, Server: "b", Share: "two"},
 		{UNC: `\\a\one`, Server: "a", Share: "one"},
 	})
-	if l.GetAgent() != "hall" || l.GetTimestampSeconds() != 100 || len(l.GetPrinters()) != 2 {
-		t.Fatalf("got %v", l)
+	if l.Agent != "hall" || len(l.Printers) != 2 {
+		t.Fatalf("got %+v", l)
 	}
-	if l.Printers[0].GetUnc() != `\\a\one` || l.Printers[0].GetServer() != "a" || l.Printers[0].GetShare() != "one" {
-		t.Errorf("not sorted or wrong fields: %v", l.Printers)
+	if l.Printers[0].UNC != `\\a\one` || l.Printers[0].Server != "a" || l.Printers[0].Share != "one" {
+		t.Errorf("not sorted or wrong fields: %+v", l.Printers)
 	}
 }

@@ -4,8 +4,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	tpb "github.com/contester/printing3/tickets"
 )
 
 func TestBlockingCondition(t *testing.T) {
@@ -132,8 +130,8 @@ func (f *alertSpooler) RemotePrinters() ([]remotePrinter, error) { return nil, n
 func TestAlertMonitor(t *testing.T) {
 	t0 := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 	sp := &alertSpooler{}
-	var sent []*tpb.PrinterAlert
-	m := newAlertMonitor(sp, "agent1", 20*time.Second, func(a *tpb.PrinterAlert) { sent = append(sent, a) })
+	var sent []*printerAlert
+	m := newAlertMonitor(sp, "agent1", 20*time.Second, func(a *printerAlert) { sent = append(sent, a) })
 	const p = `\\srv\p1`
 
 	m.begin(p)
