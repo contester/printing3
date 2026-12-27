@@ -142,3 +142,52 @@ func TestPrinterList(t *testing.T) {
 		t.Errorf("not sorted or wrong fields: %+v", l.Printers)
 	}
 }
+
+func TestDryRunSpooler(t *testing.T) {
+	sp := newDryRunSpooler(`  \\dryrun\room101 , , local-printer , \\srv\share\extra ,   `)
+	got, err := sp.RemotePrinters()
+	if err != nil {
+		t.Fatalf("RemotePrinters error: %v", err)
+	}
+	want := []remotePrinter{
+		{UNC: `\\dryrun\room101`, Server: "dryrun", Share: "room101"},
+		{UNC: "local-printer"},
+		{UNC: `\\srv\share\extra`},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d printers (%+v), want %d (%+v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("printer[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	// Returned slice must be a copy.
+	got[0].UNC = "mutated"
+	again, err := sp.RemotePrinters()
+	if err != nil {
+		t.Fatalf("RemotePrinters second call error: %v", err)
+	}
+	if again[0].UNC != `\\dryrun\room101` {
+		t.Errorf("RemotePrinters leaked internal slice: %+v", again)
+	}
+
+	pi, err := sp.Printer(`\\dryrun\room101`)
+	if err != nil {
+		t.Fatalf("Printer error: %v", err)
+	}
+	if pi.Driver != "dry-run" || printerProblem(pi) != "" {
+		t.Errorf("unexpected printerInfo %+v (problem=%q)", pi, printerProblem(pi))
+	}
+
+	jobs, err := sp.Jobs(`\\dryrun\room101`)
+	if err != nil || jobs != nil {
+		t.Errorf("Jobs = (%v, %v), want (nil, nil)", jobs, err)
+	}
+
+	empty, err := newDryRunSpooler(" ,  , ").RemotePrinters()
+	if err != nil || len(empty) != 0 {
+		t.Errorf("empty spec: RemotePrinters = (%+v, %v), want empty", empty, err)
+	}
+}

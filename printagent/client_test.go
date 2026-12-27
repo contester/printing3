@@ -771,3 +771,205 @@ func TestHandleClaimedJobWritesOptionalWorkdirCopy(t *testing.T) {
 		t.Fatalf("debug copy mismatch: %q, err=%v", saved, err)
 	}
 }
+
+func TestDryRunServerEndToEnd(t *testing.T) {
+	const (
+		printer1 = `\\dryrun\room101`
+		printer2 = `\\dryrun\room102`
+		token    = "tok-dry"
+		agentID  = "agent-dry"
+	)
+	pdfBytes := []byte("%PDF-1.4 dry run end-to-end payload")
+	goodHash := sha256Hex(pdfBytes)
+	badHash := strings.Repeat("f", 64)
+
+	var (
+		mu          sync.Mutex
+		gotPrinters printersRequest
+		putCount    int
+		queue       = []claimedJob{
+			{AttemptID: 101, JobID: 1001, Printer: printer1, SHA256: goodHash},
+			{AttemptID: 102, JobID: 1002, Printer: printer2, SHA256: badHash},
+		}
+		acks = map[int64]ackRequest{}
+	)
+	var (
+		firstClaimOnce sync.Once
+		firstClaimDone = make(chan struct{})
+		jobsReady      atomic.Bool
+		sseNotified    atomic.Bool
+		allAcked       = make(chan struct{})
+		ackOnce        sync.Once
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkAuthHeaders(t, r, token, agentID)
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/printagent/printers":
+			var req printersRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode printers: %v", err)
+			}
+			mu.Lock()
+			gotPrinters = req
+			putCount++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/printagent/events":
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flusher", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher.Flush()
+
+			// Wait until startup claim returns 204 so we exercise SSE job_available wakeup.
+			select {
+			case <-firstClaimDone:
+			case <-r.Context().Done():
+				return
+			}
+			jobsReady.Store(true)
+			sseNotified.Store(true)
+			_, _ = fmt.Fprint(w, "event: job_available\ndata: {}\n\n")
+			flusher.Flush()
+			<-r.Context().Done()
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/printagent/jobs/claim":
+			var req claimRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode claim: %v", err)
+			}
+			if req.Agent != agentID || req.LeaseSec != defaultLeaseSeconds {
+				t.Errorf("unexpected claim metadata: %+v", req)
+			}
+			if !jobsReady.Load() {
+				if len(req.Printers) != 2 || req.Printers[0] != printer1 || req.Printers[1] != printer2 {
+					t.Errorf("initial claim printers = %v, want [%s %s]", req.Printers, printer1, printer2)
+				}
+				firstClaimOnce.Do(func() { close(firstClaimDone) })
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			allowed := make(map[string]bool, len(req.Printers))
+			for _, p := range req.Printers {
+				allowed[p] = true
+			}
+			mu.Lock()
+			idx := -1
+			for i, j := range queue {
+				if allowed[j.Printer] {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			job := queue[idx]
+			queue = append(queue[:idx], queue[idx+1:]...)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(job)
+
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pdf"):
+			w.Header().Set("X-Content-SHA256", goodHash)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(pdfBytes)
+
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/ack"):
+			var id int64
+			_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/printagent/jobs/%d/ack", &id)
+			var req ackRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode ack: %v", err)
+			}
+			mu.Lock()
+			acks[id] = req
+			done := len(acks) == 2
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			if done {
+				ackOnce.Do(func() { close(allAcked) })
+			}
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	workDir := t.TempDir()
+	sp := newDryRunSpooler(" " + printer2 + " , , " + printer1 + " ")
+	srv := newServer(sconfig{
+		ServerURL:           ts.URL,
+		Token:               token,
+		AgentName:           agentID,
+		Workdir:             workDir,
+		PollIntervalSeconds: 60,
+	}, sp)
+	srv.dryRun = true
+	srv.client = newAgentClient(ts.URL, token, agentID)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		srv.run(ctx)
+	}()
+
+	select {
+	case <-allAcked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for dry-run jobs to be acked")
+	}
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server.run did not exit after cancel")
+	}
+
+	if !sseNotified.Load() {
+		t.Error("expected SSE job_available event to be sent")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if putCount != 1 {
+		t.Fatalf("PUT /printers count = %d, want 1", putCount)
+	}
+	if gotPrinters.Agent != agentID || len(gotPrinters.Printers) != 2 ||
+		gotPrinters.Printers[0] != (remotePrinterPayload{UNC: printer1, Server: "dryrun", Share: "room101"}) ||
+		gotPrinters.Printers[1] != (remotePrinterPayload{UNC: printer2, Server: "dryrun", Share: "room102"}) {
+		t.Fatalf("unexpected PUT /printers payload: %+v", gotPrinters)
+	}
+	ackOK := acks[101]
+	if ackOK.Agent != agentID || ackOK.Status != "printed" || ackOK.Detail != "dry run" || ackOK.Error != "" || ackOK.SpoolerJobID != 0 {
+		t.Errorf("ack[101] = %+v, want status=printed detail=%q", ackOK, "dry run")
+	}
+	ackBad := acks[102]
+	if ackBad.Agent != agentID || ackBad.Status != "failed" || !strings.Contains(ackBad.Error, "sha256 mismatch") {
+		t.Errorf("ack[102] = %+v, want status=failed with sha256 mismatch", ackBad)
+	}
+
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), "-a-101.pdf") {
+		t.Fatalf("expected only valid attempt *-a-101.pdf in Workdir, got %v", entries)
+	}
+	saved, err := os.ReadFile(filepath.Join(workDir, entries[0].Name()))
+	if err != nil || string(saved) != string(pdfBytes) {
+		t.Fatalf("Workdir PDF mismatch: %q, err=%v", saved, err)
+	}
+}

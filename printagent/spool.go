@@ -121,6 +121,40 @@ type spooler interface {
 	RemotePrinters() ([]remotePrinter, error)
 }
 
+// dryRunSpooler mocks a Windows spooler for end-to-end dry runs without a
+// Windows host or print server.
+type dryRunSpooler struct {
+	printers []remotePrinter
+}
+
+func newDryRunSpooler(spec string) spooler {
+	var printers []remotePrinter
+	for _, part := range strings.Split(spec, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		if rp, ok := parseUNC(name); ok {
+			printers = append(printers, rp)
+		} else {
+			printers = append(printers, remotePrinter{UNC: name})
+		}
+	}
+	return &dryRunSpooler{printers: printers}
+}
+
+func (d *dryRunSpooler) Printer(string) (printerInfo, error) {
+	return printerInfo{Driver: "dry-run"}, nil
+}
+
+func (d *dryRunSpooler) Jobs(string) ([]jobInfo, error) {
+	return nil, nil
+}
+
+func (d *dryRunSpooler) RemotePrinters() ([]remotePrinter, error) {
+	return append([]remotePrinter(nil), d.printers...), nil
+}
+
 // remotePrinter is a printer connection, \\server\share.
 type remotePrinter struct {
 	UNC, Server, Share string

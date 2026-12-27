@@ -467,19 +467,27 @@ func (s *sconfig) pollInterval() time.Duration {
 }
 
 var (
-	configFile = flag.String("config", "config.toml", "Config file")
-	dryRun     = flag.Bool("dry_run", false, "dry run")
-	listOnly   = flag.Bool("list_printers", false, "print the remote printers this agent would report, and exit")
+	configFile     = flag.String("config", "config.toml", "Config file")
+	dryRun         = flag.Bool("dry_run", false, "dry run")
+	dryRunPrinters = flag.String("dry_run_printers", "", "comma-separated list of printer UNC/names to mock (requires -dry_run)")
+	listOnly       = flag.Bool("list_printers", false, "print the remote printers this agent would report, and exit")
 )
 
 func main() {
 	flag.Parse()
+	if *dryRunPrinters != "" && !*dryRun {
+		log.Fatal("-dry_run_printers requires -dry_run")
+	}
 	var cfg sconfig
 	if _, err := toml.DecodeFile(*configFile, &cfg); err != nil {
 		log.Fatal(err)
 	}
 
-	srv := newServer(cfg, newSpooler())
+	sp := newSpooler()
+	if *dryRunPrinters != "" {
+		sp = newDryRunSpooler(*dryRunPrinters)
+	}
+	srv := newServer(cfg, sp)
 	srv.dryRun = *dryRun
 
 	if *listOnly {
